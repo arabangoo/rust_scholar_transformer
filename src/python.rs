@@ -39,6 +39,9 @@ impl Retriever {
     /// - `arxiv_categories`: 라이브 API 의 분류 한정(예: `["cs.CL", "eess.AS"]`).
     /// - `arxiv_oai_set`: OAI 경로의 set 한정(예: `"cs"`). 지정하지 않으면 전 분야를 수확한다.
     /// - `arxiv_oai_days`: OAI 경로의 수확 창(기본 7일).
+    /// - `arxiv_oai_max_pages`: OAI 경로가 따라갈 페이지 수(기본 1). 페이지당 약 3.6MB /
+    ///   1300건이라 올리면 `timeout_secs` 도 함께 올려야 한다.
+    /// - `timeout_secs`: 소스별 타임아웃(기본 10초). OAI 를 여러 페이지 훑을 때 올린다.
     #[new]
     #[pyo3(signature = (
         sources=None,
@@ -48,6 +51,8 @@ impl Retriever {
         arxiv_categories=None,
         arxiv_oai_set=None,
         arxiv_oai_days=None,
+        arxiv_oai_max_pages=None,
+        timeout_secs=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -58,9 +63,14 @@ impl Retriever {
         arxiv_categories: Option<Vec<String>>,
         arxiv_oai_set: Option<String>,
         arxiv_oai_days: Option<i64>,
+        arxiv_oai_max_pages: Option<usize>,
+        timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let mut engine = Engine::new();
+        if let Some(secs) = timeout_secs {
+            engine = engine.with_timeout(std::time::Duration::from_secs(secs.max(1)));
+        }
         let wanted = sources.unwrap_or_else(|| vec!["arxiv".to_string(), "news".to_string()]);
 
         for s in &wanted {
@@ -79,6 +89,9 @@ impl Retriever {
                     }
                     if let Some(days) = arxiv_oai_days {
                         src = src.with_from_days(days);
+                    }
+                    if let Some(pages) = arxiv_oai_max_pages {
+                        src = src.with_max_pages(pages);
                     }
                     engine.register(Box::new(src));
                 }

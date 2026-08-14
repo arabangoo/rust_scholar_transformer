@@ -19,8 +19,6 @@
 //! 논문이 메타데이터만 갱신돼도 최근 수확에 섞인다. 반환되는 `published_at` 은 원 제출일이므로
 //! 날짜가 흩어져 보이는 것은 이 때문이다. 제출일 기준 정렬이 필요하면 라이브 API 를 쓴다.
 
-use std::time::Duration;
-
 use chrono::{Duration as ChronoDuration, Utc};
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
@@ -48,6 +46,10 @@ pub struct ArxivOaiSource {
     set: Option<String>,
     language: Option<String>,
     /// resumptionToken 을 따라갈 최대 페이지 수. 수확량과 소요 시간의 상한을 함께 정한다.
+    ///
+    /// 기본은 1 이다. 한 페이지가 약 3.6MB / 1300건이라 페이지를 늘리면 엔진 기본 타임아웃
+    /// (10초)을 쉽게 넘긴다(실측: 3페이지 8.5초, 조건에 따라 초과). 더 넓게 훑으려면 이 값과
+    /// 엔진 타임아웃을 함께 올린다.
     max_pages: usize,
 }
 
@@ -59,11 +61,12 @@ impl ArxivOaiSource {
             from_days: 7,
             set: None,
             language: Some("en".to_string()),
-            max_pages: 3,
+            max_pages: 1,
         }
     }
 
-    /// resumptionToken 을 따라갈 최대 페이지 수(기본 3). 0 이나 1 이면 첫 페이지만 본다.
+    /// resumptionToken 을 따라갈 최대 페이지 수(기본 1). 올릴 때는 엔진 타임아웃도 함께 올린다
+    /// ([`crate::Engine::with_timeout`]). 페이지당 약 3.6MB / 1300건이다.
     pub fn with_max_pages(mut self, pages: usize) -> Self {
         self.max_pages = pages.max(1);
         self
@@ -143,11 +146,7 @@ impl Source for ArxivOaiSource {
             records.extend(recs);
 
             match next {
-                Some(t) if !t.trim().is_empty() && page + 1 < self.max_pages => {
-                    token = Some(t);
-                    // 다음 페이지 전 공손한 간격.
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
+                Some(t) if !t.trim().is_empty() && page + 1 < self.max_pages => token = Some(t),
                 _ => break,
             }
         }
@@ -164,15 +163,17 @@ impl Source for ArxivOaiSource {
 
         let mut docs = Vec::new();
         for r in records {
-            let title = normalize_title(&r.title);
-            let summary = if r.description.is_empty() { None } else { Some(strip_html(&r.description)) };
-
+            // 정규화(strip_html 등)는 필터를 통과한 레코드에만 한다. 한 페이지가 1300건이라
+            // 전량을 먼저 정규화하면 그 비용이 통째로 버려지고 엔진 타임아웃을 넘긴다.
             if !terms.is_empty() {
-                let hay = format!("{} {}", title, summary.clone().unwrap_or_default()).to_lowercase();
-                if !terms.iter().all(|t| hay.contains(t.as_str())) {
+                let raw = format!("{} {}", r.title, r.description).to_lowercase();
+                if !terms.iter().all(|t| raw.contains(t.as_str())) {
                     continue;
                 }
             }
+
+            let title = normalize_title(&r.title);
+            let summary = if r.description.is_empty() { None } else { Some(strip_html(&r.description)) };
 
             let arxiv_id = arxiv_id_from_url(&r.identifier);
             docs.push(Document {

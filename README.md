@@ -288,7 +288,7 @@ MinIntervalLimiter::from_millis(ms)              // per-source minimum interval 
 | Source | Type / key | Status |
 |---|---|---|
 | arXiv (primary) | `ArxivSource` / no key | live search API over the whole archive. Phrase-aware `AND` query builder, optional `cat:` narrowing, HTTP status pre-check + 429 backoff |
-| arXiv (secondary) | `ArxivOaiSource` / no key | OAI-PMH harvest of the last N days + in-memory `AND` filter, `resumptionToken` paging. For sweeping a recent window by category, and as a fallback |
+| arXiv (secondary) | `ArxivOaiSource` / no key | OAI-PMH harvest of the last N days + in-memory `AND` filter, optional `resumptionToken` paging. For sweeping a recent window by category, and as a fallback. Heavy: about 3.6 MB / 1300 records per page |
 | Blogs/RSS | `RssSource` / no key | concurrent fetch of subscribed feeds + keyword filter + per-feed reliability |
 | News | `GoogleNewsSource` / no key | Google News RSS search (public RSS, not an API) |
 | YouTube | `YoutubeSource` / **key required** | Data API v3 metadata. Does not handle captions (below) |
@@ -298,6 +298,7 @@ Verification and limitation notes:
 
 - **Free, keyless core.** arXiv + Google News RSS + blog RSS work without an API key. Only YouTube and web need a key (optional); if you register them without a key, only that adapter is handled as a warning and the rest of the results return normally (graceful partial failure). Since no LLM is called, no LLM key is needed either.
 - **The two arXiv paths answer different questions.** `ArxivSource` searches the entire archive and is what you want for "find papers about X". `ArxivOaiSource` cannot do that by construction: OAI-PMH (Open Archives Initiative Protocol for Metadata Harvesting) is a date-based harvest, so anything outside the recent window is unreachable no matter how the query is written. Reach for it when you want to sweep everything a category published in the last N days, or when the live API is unavailable. Note also that OAI `from` filters on the metadata **datestamp**, not the submission date, so an old paper whose metadata was touched will appear in a recent harvest.
+- **The OAI path is heavy, so it follows one page by default.** A single `ListRecords` page is roughly 3.6 MB and 1300 records; following three pages measured about 8.5 seconds end to end, which sits against the engine's 10-second per-source timeout. Raise `max_pages` only together with the timeout (`Engine::with_timeout`, or `timeout_secs=` from Python), and expect a source that exceeds it to be reported as a timeout warning rather than silently truncated.
 - **Query terms are combined with `AND`.** Quoted spans are kept as phrase searches. This favours precision, which means a long sentence pasted verbatim can legitimately return nothing. When a source returns nothing it says so in `warnings`, so an empty result is never silent.
 - **YouTube captions are not handled.** `captions.download` requires the video owner's permission, and unofficial extraction violates the terms of service. Only metadata (title, channel, description, publish date, URL) is handled.
 - **The web provider is replaceable.** The search supply chain changes often and is mostly paid, so it sits behind the `WebProvider` trait. Scraping-based providers carry legal risk, so they are kept separate from self-indexed or legal-API providers and used explicitly.
@@ -369,6 +370,8 @@ r = Retriever(
     arxiv_categories=["cs.CL"], # optional, narrows the live arXiv search
     arxiv_oai_set="cs",         # optional, only used by the "arxiv_oai" source
     arxiv_oai_days=7,           # optional, harvest window for "arxiv_oai"
+    arxiv_oai_max_pages=1,      # optional, resumptionToken pages to follow
+    timeout_secs=10,            # optional, per-source timeout
 )
 report = json.loads(r.search("multi-agent RAG", limit=20))   # returns a JSON string
 ```
