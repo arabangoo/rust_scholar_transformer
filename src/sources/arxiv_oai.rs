@@ -29,8 +29,6 @@ use crate::normalize::{canonicalize_url, normalize_title, parse_datetime, strip_
 use crate::source::{RatePolicy, Source};
 
 const DEFAULT_BASE_URL: &str = "https://oaipmh.arxiv.org/oai";
-const OAI_USER_AGENT: &str =
-    "rust_scholar_transformer/0.2 (+https://github.com/arabangoo/rust_scholar_transformer)";
 /// 필터에 쓸 토큰의 최소 길이. "a", "of", "in" 이 AND 조건에 들어가면 정밀도가 아니라
 /// 잡음이 된다(초록 어디에나 있다).
 const MIN_TERM_LEN: usize = 3;
@@ -93,7 +91,7 @@ impl ArxivOaiSource {
         let resp = self
             .client
             .get(&self.base_url)
-            .header(reqwest::header::USER_AGENT, OAI_USER_AGENT)
+            .header(reqwest::header::USER_AGENT, super::http_retry::default_user_agent())
             .query(params)
             .send()
             .await
@@ -101,7 +99,7 @@ impl ArxivOaiSource {
         if !resp.status().is_success() {
             return Err(FetchError::Http(format!("arXiv OAI HTTP {}", resp.status().as_u16())));
         }
-        resp.text().await.map_err(|e| FetchError::Http(e.to_string()))
+        super::http_retry::read_text_capped(resp, "arXiv OAI", 4 * super::http_retry::DEFAULT_BODY_LIMIT).await
     }
 }
 

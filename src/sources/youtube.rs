@@ -67,7 +67,7 @@ impl Source for YoutubeSource {
         if !resp.status().is_success() {
             return Err(FetchError::Http(format!("YouTube HTTP {}", resp.status().as_u16())));
         }
-        let body = resp.text().await.map_err(|e| FetchError::Http(e.to_string()))?;
+        let body = super::http_retry::read_text_capped(resp, "YouTube", super::http_retry::DEFAULT_BODY_LIMIT).await?;
         let parsed: YtResponse =
             serde_json::from_str(&body).map_err(|e| FetchError::Parse(e.to_string()))?;
 

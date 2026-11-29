@@ -98,7 +98,7 @@ impl WebProvider for BraveProvider {
         if !resp.status().is_success() {
             return Err(FetchError::Http(format!("Brave HTTP {}", resp.status().as_u16())));
         }
-        let body = resp.text().await.map_err(|e| FetchError::Http(e.to_string()))?;
+        let body = super::http_retry::read_text_capped(resp, "web search", super::http_retry::DEFAULT_BODY_LIMIT).await?;
         let parsed: BraveResp =
             serde_json::from_str(&body).map_err(|e| FetchError::Parse(e.to_string()))?;
 

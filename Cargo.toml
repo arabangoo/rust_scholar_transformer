@@ -1,6 +1,6 @@
 [package]
 name         = "rust_scholar_transformer"
-version      = "0.2.1"
+version      = "0.3.0"
 edition      = "2021"
 license      = "Apache-2.0"
 description  = "Real-time multi-source retrieval core engine (Rust) — concurrent fetch, normalize, dedup (incl. near-dup), RRF fusion, cache, rate limit. Pure-Rust, zero-FFI default, PyO3-ready."
@@ -8,6 +8,8 @@ repository   = "https://github.com/arabangoo/rust_scholar_transformer"
 readme       = "README.md"
 keywords     = ["retrieval", "rag", "arxiv", "search", "async"]
 categories   = ["asynchronous", "web-programming"]
+# 로컬 빌드 산출물(옛 휠)이 저장소에 남아 있어도 crate 와 sdist 에는 싣지 않는다.
+exclude      = ["dist/"]
 
 [lib]
 name       = "rust_scholar_transformer"

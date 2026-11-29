@@ -1,16 +1,13 @@
 //! RSS/Atom 블로그 어댑터 — 구독형. 신뢰 소스의 피드 목록을 동시에 가져와 파싱하고,
 //! 질의 키워드로 항목을 필터링한다(검색 API 가 아니라 관심 소스 기반 수집).
 
-use futures::future::join_all;
 
 use crate::error::FetchError;
 use crate::model::{Document, SearchQuery, SourceKind};
-use crate::source::{RatePolicy, Source};
+use crate::source::{RatePolicy, Source, SourceNote, SourceOutput};
 
 use super::feed_common::feed_to_docs;
 
-const RSS_USER_AGENT: &str =
-    "rust_scholar_transformer/0.1 (+https://github.com/arabangoo/rust_scholar_transformer)";
 
 /// 구독 피드 하나. `reliability` 가 0 보다 크면 그 값을 authority 점수로 쓴다(0 이면 SourceKind 기본값).
 #[derive(Debug, Clone)]
@@ -31,6 +28,9 @@ impl FeedSource {
         self
     }
 }
+
+/// 한 번에 동시에 받는 피드 수의 상한.
+const MAX_PARALLEL_FEEDS: usize = 8;
 
 /// 블로그/RSS 구독 어댑터.
 pub struct RssSource {
@@ -53,14 +53,14 @@ impl RssSource {
         let resp = self
             .client
             .get(&feed.url)
-            .header(reqwest::header::USER_AGENT, RSS_USER_AGENT)
+            .header(reqwest::header::USER_AGENT, super::http_retry::default_user_agent())
             .send()
             .await
             .map_err(|e| FetchError::Http(e.to_string()))?;
         if !resp.status().is_success() {
             return Err(FetchError::Http(format!("RSS HTTP {}", resp.status().as_u16())));
         }
-        let body = resp.text().await.map_err(|e| FetchError::Http(e.to_string()))?;
+        let body = super::http_retry::read_text_capped(resp, "RSS", super::http_retry::DEFAULT_BODY_LIMIT).await?;
         feed_to_docs(
             body.as_bytes(),
             SourceKind::Blog,
@@ -78,8 +78,14 @@ impl Source for RssSource {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Document>, FetchError> {
+        Ok(self.search_with_notes(query).await?.docs)
+    }
+
+    /// 피드별 실패를 노트로 올린다. 일부만 실패하면 받은 문서와 함께 `Partial` 노트가 나가고,
+    /// 전부 실패하면 에러다. 0.2.x 는 일부 실패를 조용히 버렸다.
+    async fn search_with_notes(&self, query: &SearchQuery) -> Result<SourceOutput, FetchError> {
         if self.feeds.is_empty() {
-            return Ok(Vec::new());
+            return Ok(SourceOutput::default());
         }
 
         // 피드들을 동시에 가져온다. 일부 피드 실패는 best-effort 로 건너뛰되, 전부 실패면 에러.
@@ -88,20 +94,32 @@ impl Source for RssSource {
         for feed in &self.feeds {
             futs.push(self.fetch_one(feed, query));
         }
-        let results: Vec<Result<Vec<Document>, FetchError>> = join_all(futs).await;
+        // 한 번에 MAX_PARALLEL_FEEDS 개까지만 동시에 받는다(피드 수백 개가 한꺼번에 나가지 않게).
+        // buffered 는 입력 순서를 보존하므로 결과 순서가 네트워크 완료 순서에 흔들리지 않는다.
+        use futures::stream::StreamExt;
+        let results: Vec<Result<Vec<Document>, FetchError>> =
+            futures::stream::iter(futs).buffered(MAX_PARALLEL_FEEDS).collect().await;
 
         let mut docs = Vec::new();
-        let mut failures = 0usize;
-        for r in results {
+        let mut notes = Vec::new();
+        let mut ok = 0usize;
+        for (feed, r) in self.feeds.iter().zip(results) {
             match r {
-                Ok(mut ds) => docs.append(&mut ds),
-                Err(_) => failures += 1,
+                Ok(mut ds) => {
+                    ok += 1;
+                    docs.append(&mut ds);
+                }
+                Err(e) => notes.push(SourceNote::partial(format!("feed '{}' ({}) failed: {e}", feed.name, feed.url))),
             }
         }
-        if docs.is_empty() && failures > 0 {
-            return Err(FetchError::Http(format!("all {failures} RSS feeds failed")));
+        if ok == 0 {
+            return Err(FetchError::Http(format!(
+                "all {} RSS feeds failed; first: {}",
+                notes.len(),
+                notes.first().map(|n| n.message.as_str()).unwrap_or("")
+            )));
         }
-        Ok(docs)
+        Ok(SourceOutput { docs, notes })
     }
 
     fn rate_policy(&self) -> RatePolicy {

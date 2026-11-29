@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "rust_scholar_transformer"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",

@@ -16,21 +16,20 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::error::FetchError;
-use crate::model::{Author, DocIdentity, Document, Score, SearchQuery, SourceKind};
+use crate::model::{Author, DocIdentity, Document, Score, SearchQuery, SortOrder, SourceKind};
 use crate::normalize::{canonicalize_url, normalize_title, title_hash};
-use crate::source::{RatePolicy, Source};
+use crate::source::{RatePolicy, Source, SourceNote, SourceOutput};
+
+use super::http_retry::{default_user_agent, send_with_retry, RetryPolicy};
 
 const DEFAULT_BASE_URL: &str = "https://export.arxiv.org/api/query";
-const DEFAULT_USER_AGENT: &str =
-    "rust_scholar_transformer/0.1 (+https://github.com/arabangoo/rust_scholar_transformer)";
 
 /// arXiv 라이브 검색 API 어댑터.
 pub struct ArxivSource {
     client: reqwest::Client,
     base_url: String,
     user_agent: String,
-    max_retries: u32,
-    retry_base_delay: Duration,
+    retry: RetryPolicy,
     /// arXiv 분류 한정(예: `["cs.CL", "eess.AS"]`). 비어 있으면 전 분야.
     categories: Vec<String>,
 }
@@ -40,9 +39,10 @@ impl ArxivSource {
         Self {
             client: reqwest::Client::new(),
             base_url: DEFAULT_BASE_URL.to_string(),
-            user_agent: DEFAULT_USER_AGENT.to_string(),
-            max_retries: 3,
-            retry_base_delay: Duration::from_secs(3),
+            user_agent: default_user_agent(),
+            // 3초를 한 번 기다린다. 그다음 6초는 예산(7초)을 넘으므로 RateLimit 으로 돌려준다.
+            // 그래서 엔진 기본 타임아웃 10초 안에서 끝난다.
+            retry: RetryPolicy::new(3, Duration::from_secs(3), Duration::from_secs(7)),
             categories: Vec::new(),
         }
     }
@@ -62,8 +62,14 @@ impl ArxivSource {
 
     /// 재시도 횟수·기본 백오프 간격 설정(테스트에서 0 으로 빠르게).
     pub fn with_retry(mut self, max_retries: u32, base_delay: Duration) -> Self {
-        self.max_retries = max_retries;
-        self.retry_base_delay = base_delay;
+        self.retry.max_retries = max_retries;
+        self.retry.base_delay = base_delay;
+        self
+    }
+
+    /// 재시도 대기 합계의 상한. 엔진의 소스별 타임아웃보다 작게 준다.
+    pub fn with_retry_budget(mut self, budget: Duration) -> Self {
+        self.retry.budget = budget;
         self
     }
 
@@ -74,42 +80,31 @@ impl ArxivSource {
     }
 
     async fn fetch(&self, q: &SearchQuery) -> Result<String, FetchError> {
-        let search_query = build_search_query(&q.text, &self.categories);
+        let (from, to) = q.effective_window(Utc::now());
+        let search_query = build_search_query_dated(&q.text, &self.categories, from, to);
         let max_results = q.limit.max(1).to_string();
+        // arXiv 는 인용 정보가 없다. 인용순 요청은 적합도순으로 대신한다.
+        let sort_by = match q.sort {
+            SortOrder::Recent => "submittedDate",
+            SortOrder::Relevance | SortOrder::Citations => "relevance",
+        };
         let params = [
             ("search_query", search_query.as_str()),
             ("start", "0"),
             ("max_results", max_results.as_str()),
-            ("sortBy", "submittedDate"),
+            ("sortBy", sort_by),
             ("sortOrder", "descending"),
         ];
 
-        let mut attempt = 0u32;
-        loop {
-            let resp = self
-                .client
+        let resp = send_with_retry("arXiv", self.retry, || {
+            self.client
                 .get(&self.base_url)
                 .header(reqwest::header::USER_AGENT, self.user_agent.as_str())
                 .header(reqwest::header::ACCEPT, "application/atom+xml,text/xml,*/*")
                 .query(&params)
-                .send()
-                .await
-                .map_err(|e| FetchError::Http(e.to_string()))?;
-
-            let status = resp.status();
-
-            // status 를 본문 파싱 전에 먼저 본다(검증된 교훈). 429 면 백오프 후 재시도.
-            if status.as_u16() == 429 && attempt < self.max_retries {
-                let wait = retry_after(&resp).unwrap_or_else(|| backoff(self.retry_base_delay, attempt));
-                attempt += 1;
-                tokio::time::sleep(wait).await;
-                continue;
-            }
-            if !status.is_success() {
-                return Err(FetchError::Http(format!("arXiv HTTP {}", status.as_u16())));
-            }
-            return resp.text().await.map_err(|e| FetchError::Http(e.to_string()));
-        }
+        })
+        .await?;
+        super::http_retry::read_text_capped(resp, "arXiv", super::http_retry::DEFAULT_BODY_LIMIT).await
     }
 
     fn parse_and_normalize(&self, xml: &str) -> Result<Vec<Document>, FetchError> {
@@ -140,6 +135,17 @@ impl Source for ArxivSource {
         self.parse_and_normalize(&xml)
     }
 
+    async fn search_with_notes(&self, query: &SearchQuery) -> Result<SourceOutput, FetchError> {
+        let docs = self.search(query).await?;
+        let mut notes = Vec::new();
+        if query.sort == SortOrder::Citations {
+            notes.push(SourceNote::notice(
+                "arXiv has no citation counts; results are in relevance order, not citation order",
+            ));
+        }
+        Ok(SourceOutput { docs, notes })
+    }
+
     fn rate_policy(&self) -> RatePolicy {
         // arXiv 권장: 요청 간 3초 + 동시 연결 1.
         RatePolicy { min_interval_ms: 3000, max_concurrency: 1, daily_quota: None }
@@ -166,6 +172,17 @@ struct AtomEntry {
     summary: Option<String>,
     #[serde(rename = "author", default)]
     authors: Vec<AtomAuthor>,
+    #[serde(rename = "category", default)]
+    categories: Vec<AtomCategory>,
+    #[serde(default)]
+    updated: Option<String>,
+}
+
+/// `<category term="cs.CL" .../>`.
+#[derive(Debug, Deserialize)]
+struct AtomCategory {
+    #[serde(rename = "@term", default)]
+    term: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,6 +253,26 @@ fn build_search_query(text: &str, categories: &[String]) -> String {
     }
 }
 
+/// [`build_search_query`] 에 제출일 범위 절을 붙인다. 한쪽만 주면 다른 쪽은 열린 끝으로 채운다.
+///
+/// arXiv 문법은 `submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM]`(GMT) 이다. 최신순으로만 받으면
+/// 붐비는 분류는 100편이 하루이틀 치라 "최근 한 달" 같은 창을 만들 수 없다. 기간 절을 서버에
+/// 넘겨야 창 안에서 적합도순으로 받을 수 있다.
+fn build_search_query_dated(
+    text: &str,
+    categories: &[String],
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> String {
+    let core = build_search_query(text, categories);
+    if from.is_none() && to.is_none() {
+        return core;
+    }
+    let lo = from.map(|d| d.format("%Y%m%d%H%M").to_string()).unwrap_or_else(|| "199101010000".to_string());
+    let hi = to.map(|d| d.format("%Y%m%d%H%M").to_string()).unwrap_or_else(|| "299912312359".to_string());
+    format!("({core}) AND submittedDate:[{lo} TO {hi}]")
+}
+
 /// arXiv 질의 문법에서 의미를 갖는 문자를 떼어낸다. 괄호·콜론·따옴표가 토큰에 섞여 들어가면
 /// 질의 전체가 문법 오류가 되어 조용히 빈 결과를 낸다.
 fn sanitize_token(tok: &str) -> String {
@@ -262,6 +299,17 @@ fn entry_to_doc(e: AtomEntry, now: DateTime<Utc>) -> Document {
         .map(|a| Author::new(normalize_title(&a.name)))
         .collect();
 
+    // 분류는 태그로, 대표 분류(첫 분류)와 갱신 시각은 원본 메타로 남긴다.
+    let tags: Vec<String> =
+        e.categories.iter().map(|c| c.term.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    let mut extra = HashMap::new();
+    if let Some(first) = tags.first() {
+        extra.insert("primaryCategory".to_string(), serde_json::Value::String(first.clone()));
+    }
+    if let Some(u) = e.updated.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        extra.insert("updated".to_string(), serde_json::Value::String(u.to_string()));
+    }
+
     let identity = DocIdentity {
         doi: None,
         arxiv_id,
@@ -280,10 +328,10 @@ fn entry_to_doc(e: AtomEntry, now: DateTime<Utc>) -> Document {
         summary: e.summary.map(|s| normalize_title(&s)),
         content: None,
         language: Some("en".to_string()),
-        tags: Vec::new(),
+        tags,
         sources: vec![SourceKind::Arxiv],
         score: Score::default(),
-        extra: HashMap::new(),
+        extra,
     }
 }
 
@@ -299,17 +347,6 @@ fn arxiv_id_from_id_url(id_url: &str) -> Option<String> {
         _ => after,
     };
     Some(core.to_string())
-}
-
-fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
-    let v = resp.headers().get(reqwest::header::RETRY_AFTER)?;
-    let secs: u64 = v.to_str().ok()?.trim().parse().ok()?;
-    Some(Duration::from_secs(secs))
-}
-
-fn backoff(base: Duration, attempt: u32) -> Duration {
-    let factor = 1u32 << attempt.min(5);
-    base.saturating_mul(factor).min(Duration::from_secs(30))
 }
 
 #[cfg(test)]
@@ -383,8 +420,12 @@ mod tests {
     <title>Sample One</title>
     <published>2023-01-01T00:00:00Z</published>
     <summary>S1.</summary>
+    <updated>2023-01-05T00:00:00Z</updated>
     <author><name>Alice</name></author>
     <author><name>Bob</name></author>
+    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.SD" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.SD" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="eess.AS" scheme="http://arxiv.org/schemas/atom"/>
   </entry>
 </feed>"#;
         let src = ArxivSource::new();
@@ -394,5 +435,23 @@ mod tests {
         assert_eq!(docs[0].identity.arxiv_id.as_deref(), Some("2301.00001"));
         assert_eq!(docs[0].authors.len(), 2);
         assert!(docs[0].published_at.is_some());
+        assert_eq!(docs[0].tags, vec!["cs.SD".to_string(), "eess.AS".to_string()]);
+        assert_eq!(docs[0].extra.get("primaryCategory"), Some(&serde_json::json!("cs.SD")));
+    }
+
+    #[test]
+    fn appends_submitted_date_clause() {
+        use chrono::TimeZone;
+        let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 3, 31, 23, 59, 0).unwrap();
+        assert_eq!(
+            build_search_query_dated("whisper", &[], Some(from), Some(to)),
+            "(all:whisper) AND submittedDate:[202601010000 TO 202603312359]"
+        );
+        assert_eq!(
+            build_search_query_dated("whisper", &[], Some(from), None),
+            "(all:whisper) AND submittedDate:[202601010000 TO 299912312359]"
+        );
+        assert_eq!(build_search_query_dated("whisper", &[], None, None), "all:whisper");
     }
 }

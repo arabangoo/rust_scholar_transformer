@@ -64,7 +64,7 @@ async fn arxiv_gives_up_after_persistent_429() {
         .with_retry(2, Duration::ZERO);
     let err = src.search(&SearchQuery::from_text("x", 5)).await.unwrap_err();
     match err {
-        FetchError::Http(m) => assert!(m.contains("429"), "expected 429 in: {m}"),
+        FetchError::RateLimit(m) => assert!(m.contains("429"), "expected 429 in: {m}"),
         other => panic!("unexpected error: {other:?}"),
     }
 }

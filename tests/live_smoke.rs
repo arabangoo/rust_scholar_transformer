@@ -111,3 +111,76 @@ async fn arxiv_oai_live_fits_in_engine_timeout() {
         ENGINE_DEFAULT_TIMEOUT.as_secs()
     );
 }
+
+// ── 0.3.0 계약의 실물 시험 ────────────────────────────────────────────
+
+/// 기간 절이 실제 arXiv 문법으로 통하고, 창 밖 논문을 돌려주지 않는다.
+#[tokio::test]
+#[ignore = "네트워크 필요. cargo test --test live_smoke -- --ignored"]
+async fn arxiv_live_date_window_is_enforced_by_the_server() {
+    use chrono::TimeZone;
+    let from = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let to = chrono::Utc.with_ymd_and_hms(2026, 3, 31, 23, 59, 0).unwrap();
+    let q = SearchQuery::from_text("\"speaker diarization\"", 10)
+        .with_sort(rust_scholar_transformer::SortOrder::Relevance)
+        .with_dates(Some(from), Some(to));
+    let docs = ArxivSource::new().search(&q).await.expect("arXiv 라이브 API 호출 실패");
+    assert!(!docs.is_empty(), "기간 절이 문법 오류면 조용히 0건이 된다");
+    for d in &docs {
+        let p = d.published_at.expect("arXiv 는 제출일을 준다");
+        assert!(p >= from && p <= to, "창 밖 논문: {} {}", p, d.title);
+    }
+}
+
+/// 적합도순과 최신순이 실제로 다른 목록을 준다(정렬 인자가 서버에 닿는다).
+#[tokio::test]
+#[ignore = "네트워크 필요. cargo test --test live_smoke -- --ignored"]
+async fn arxiv_live_relevance_differs_from_recent() {
+    let src = ArxivSource::new();
+    let recent = src.search(&SearchQuery::from_text("\"speaker diarization\"", 10)).await.expect("recent");
+    tokio::time::sleep(Duration::from_secs(3)).await; // arXiv 3초 간격
+    let relevant = src
+        .search(&SearchQuery::from_text("\"speaker diarization\"", 10).with_sort(rust_scholar_transformer::SortOrder::Relevance))
+        .await
+        .expect("relevance");
+    let ids = |v: &[rust_scholar_transformer::Document]| v.iter().map(|d| d.identity.arxiv_id.clone()).collect::<Vec<_>>();
+    assert_ne!(ids(&recent), ids(&relevant), "정렬을 바꿨는데 같은 목록이면 sortBy 가 무시된 것이다");
+}
+
+/// Semantic Scholar 인용순 첫 결과의 인용 수가 둘째 이상이고, 인용 수가 실린다.
+/// 비인증 공유 한도라 429 가 나면 실패가 아니라 건너뛴다(계약이 아니라 한도의 문제).
+#[tokio::test]
+#[ignore = "네트워크 필요. cargo test --test live_smoke -- --ignored"]
+async fn semantic_scholar_live_citation_order() {
+    let src = rust_scholar_transformer::SemanticScholarSource::new();
+    let q = SearchQuery::from_text("\"speaker diarization\"", 10).with_sort(rust_scholar_transformer::SortOrder::Citations);
+    match src.search(&q).await {
+        Err(rust_scholar_transformer::FetchError::RateLimit(m)) => println!("  건너뜀(공유 한도): {m}"),
+        Err(e) => panic!("Semantic Scholar 호출 실패: {e}"),
+        Ok(docs) => {
+            assert!(docs.len() >= 2);
+            let c = |i: usize| docs[i].extra.get("citationCount").and_then(|v| v.as_u64()).expect("citationCount");
+            assert!(c(0) >= c(1), "인용순이 아니다: {} < {}", c(0), c(1));
+            for d in docs.iter().take(3) {
+                println!("  {} {}", d.extra["citationCount"], d.title);
+            }
+        }
+    }
+}
+
+/// 캐시를 단 엔진의 두 번째 같은 질의는 네트워크 없이 같은 결과를 준다.
+#[tokio::test]
+#[ignore = "네트워크 필요. cargo test --test live_smoke -- --ignored"]
+async fn engine_live_cache_serves_the_second_call() {
+    let mut engine = rust_scholar_transformer::Engine::new()
+        .with_cache(Box::new(rust_scholar_transformer::MemoryCache::new(Duration::from_secs(60), 10)));
+    engine.register(Box::new(ArxivSource::new()));
+    let q = || SearchQuery::from_text("\"speaker diarization\"", 5);
+    let first = engine.search(q()).await;
+    assert!(!first.docs.is_empty(), "{:?}", first.warnings);
+    let t0 = Instant::now();
+    let second = engine.search(q()).await;
+    assert!(t0.elapsed() < Duration::from_millis(200), "캐시 적중이면 네트워크를 타지 않는다");
+    let ids = |r: &rust_scholar_transformer::SearchReport| r.docs.iter().map(|d| d.url.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&first), ids(&second));
+}

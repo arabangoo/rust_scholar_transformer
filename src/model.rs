@@ -12,6 +12,8 @@ pub enum SourceKind {
     Blog,
     Youtube,
     Web,
+    /// Semantic Scholar(학술 그래프: 인용 수, 분야, 게재 정보).
+    Scholar,
 }
 
 /// 저자.
@@ -79,6 +81,53 @@ pub enum Recency {
     Year,
 }
 
+/// 결과 정렬 기준. 소스마다 지원 범위가 달라, 지원하지 않는 소스는 가장 가까운 정렬로 대신한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SortOrder {
+    /// 최신순(기본). arXiv 제출일, Semantic Scholar 게재일.
+    #[default]
+    Recent,
+    /// 질의 적합도순. arXiv `sortBy=relevance`, Semantic Scholar 적합도 검색.
+    Relevance,
+    /// 인용 수순. Semantic Scholar 만 지원하고 arXiv 는 적합도순으로 대신한다.
+    Citations,
+}
+
+impl SortOrder {
+    /// `"recent"`(`"submitted"`, `"date"`), `"relevance"`, `"citations"` 를 읽는다.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "recent" | "submitted" | "date" | "newest" => Some(Self::Recent),
+            "relevance" | "relevant" => Some(Self::Relevance),
+            "citations" | "citation" | "cited" => Some(Self::Citations),
+            _ => None,
+        }
+    }
+}
+
+impl Recency {
+    /// `"day"`, `"week"`, `"month"`, `"year"` 를 읽는다.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "day" | "1d" => Some(Self::Day),
+            "week" | "7d" => Some(Self::Week),
+            "month" | "30d" => Some(Self::Month),
+            "year" | "1y" => Some(Self::Year),
+            _ => None,
+        }
+    }
+
+    /// 창의 길이(일).
+    pub fn days(self) -> i64 {
+        match self {
+            Self::Day => 1,
+            Self::Week => 7,
+            Self::Month => 31,
+            Self::Year => 366,
+        }
+    }
+}
+
 /// 출처 비의존 질의.
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
@@ -91,6 +140,8 @@ pub struct SearchQuery {
     pub recency: Option<Recency>,
     pub from_date: Option<DateTime<Utc>>,
     pub to_date: Option<DateTime<Utc>>,
+    /// 정렬 기준(기본 최신순).
+    pub sort: SortOrder,
     /// 전문 추출 여부(비용·속도 영향). Phase 1 arXiv 에서는 미적용.
     pub include_content: bool,
     /// 호출자(LLM)가 제공하는 쿼리 확장. 코어는 받아 처리만 한다.
@@ -108,6 +159,7 @@ impl SearchQuery {
             recency: None,
             from_date: None,
             to_date: None,
+            sort: SortOrder::Recent,
             include_content: false,
             expansions: Vec::new(),
         }
@@ -117,5 +169,34 @@ impl SearchQuery {
     pub fn with_sources(mut self, sources: Vec<SourceKind>) -> Self {
         self.sources = sources;
         self
+    }
+
+    /// 정렬 기준을 정한다.
+    pub fn with_sort(mut self, sort: SortOrder) -> Self {
+        self.sort = sort;
+        self
+    }
+
+    /// 신선도 창을 정한다(오늘부터 거꾸로).
+    pub fn with_recency(mut self, recency: Recency) -> Self {
+        self.recency = Some(recency);
+        self
+    }
+
+    /// 게재일 범위를 정한다(양끝 포함, 한쪽만 줘도 된다).
+    pub fn with_dates(mut self, from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Self {
+        self.from_date = from;
+        self.to_date = to;
+        self
+    }
+
+    /// recency 와 from/to 를 합친 실제 기간. recency 는 `now` 기준 하한이 되고, 더 좁은 쪽이 이긴다.
+    pub fn effective_window(&self, now: DateTime<Utc>) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        let rec_from = self.recency.map(|r| now - chrono::Duration::days(r.days()));
+        let from = match (self.from_date, rec_from) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        (from, self.to_date)
     }
 }

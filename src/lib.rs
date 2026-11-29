@@ -10,13 +10,13 @@
 //!
 //! ## 현재 구현
 //! - [`Document`]/[`SearchQuery`] 스키마, [`Source`] 트레이트
-//! - arXiv 어댑터([`sources::ArxivSource`]) — 라이브 검색 API 경로, HTTP status 선확인 + 429 백오프
+//! - arXiv 어댑터([`sources::ArxivSource`]) — 라이브 검색 API 경로, 기간 절과 정렬, 429 재시도 예산
+//! - Semantic Scholar 어댑터([`sources::SemanticScholarSource`]) — 인용 수, 기간과 인용순 정렬
 //! - 블로그/RSS 구독 어댑터([`sources::RssSource`]) · Google News 검색 어댑터([`sources::GoogleNewsSource`])
-//! - 정체성 기반 중복제거([`dedup`]) + RRF 순위 융합 + 신선도·신뢰도 2차 신호([`fusion`])
+//! - 다중 키 정체성 중복제거([`dedup`]) + (가중) RRF 순위 융합 + 신선도·신뢰도 2차 신호([`fusion`])
 //! - fan-out [`Engine`] — 동시 실행 + 부분 실패를 [`SearchReport`] 로 표면화
 //!
-//! 후속 Phase(arXiv OAI-PMH 1순위 경로 + 로컬 인덱스, 유튜브·웹 provider, MinHash-LSH
-//! 근접중복, 캐시, PyO3 바인딩)는 README 참조.
+//! 소스별 동작과 성숙도는 README 참조.
 
 pub mod cache;
 pub mod dedup;
@@ -34,11 +34,11 @@ mod python;
 
 pub use cache::{Cache, MemoryCache};
 pub use engine::Engine;
-pub use error::{ConnectorWarning, FetchError, SearchReport};
-pub use model::{Author, DocIdentity, Document, Recency, Score, SearchQuery, SourceKind};
+pub use error::{ConnectorWarning, FetchError, SearchReport, WarningKind};
+pub use model::{Author, DocIdentity, Document, Recency, Score, SearchQuery, SortOrder, SourceKind};
 pub use ratelimit::MinIntervalLimiter;
-pub use source::{RatePolicy, Source};
+pub use source::{RatePolicy, Source, SourceNote, SourceOutput};
 pub use sources::{
-    ArxivOaiSource, ArxivSource, BraveProvider, FeedSource, GoogleNewsSource, RssSource, WebProvider,
-    WebSource, YoutubeSource,
+    ArxivOaiSource, ArxivSource, BraveProvider, FeedSource, GoogleNewsSource, RetryPolicy, RssSource,
+    SemanticScholarSource, WebProvider, WebSource, YoutubeSource,
 };
